@@ -1,0 +1,113 @@
+name: Flaky test agent
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Open a draft PR if a fix passes validation
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: flaky-test-agent-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  detect:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      proposed: ${{ steps.detect.outputs.proposed }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - name: Read PR history
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -o pipefail
+          history="$RUNNER_TEMP/flaky-agent-history.json"
+          if ! {
+            gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
+              -f state=closed -f base="$DEFAULT_BRANCH" -f sort=updated \
+              -f direction=desc -F per_page=100 &&
+            gh api --paginate --method GET "repos/$GITHUB_REPOSITORY/pulls" \
+              -f state=open -f base="$DEFAULT_BRANCH" -F per_page=100
+          } | jq -s 'add // []' > "$history"; then
+            echo '[]' > "$history"
+            echo '::warning::Could not load recent PR outcomes. Using the default strategy order.'
+          fi
+      - name: Detect flakes and validate a fix
+        id: detect
+        env:
+          BASE_URL: ${{ vars.FLAKY_AGENT_BASE_URL }}
+          FLAKY_AGENT_OUT: ${{ runner.temp }}/flaky-agent
+          FLAKY_AGENT_HISTORY: ${{ runner.temp }}/flaky-agent-history.json
+          FLAKY_AGENT_BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          node .github/flaky-agent/run.mjs
+          if [[ -f "$FLAKY_AGENT_OUT/proposal.json" && -f "$FLAKY_AGENT_OUT/fix.patch" ]]; then
+            echo 'proposed=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Summarize detection
+        if: always()
+        env:
+          FLAKY_AGENT_OUT: ${{ runner.temp }}/flaky-agent
+        run: |
+          if [[ -f "$FLAKY_AGENT_OUT/report.md" ]]; then
+            cat "$FLAKY_AGENT_OUT/report.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload flaky test report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: flaky-test-agent
+          path: |
+            ${{ runner.temp }}/flaky-agent/report.md
+            ${{ runner.temp }}/flaky-agent/proposal.json
+            ${{ runner.temp }}/flaky-agent/fix.patch
+          overwrite: true
+          retention-days: 14
+
+  publish:
+    needs: detect
+    if: needs.detect.outputs.proposed == 'true' && (github.event_name == 'schedule' || inputs.publish)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: flaky-test-agent
+          path: ${{ runner.temp }}/flaky-agent
+      - name: Open a draft fix PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FLAKY_AGENT_OUT: ${{ runner.temp }}/flaky-agent
+          FLAKY_AGENT_BASE: ${{ github.event.repository.default_branch }}
+        run: node .github/flaky-agent/publish.mjs

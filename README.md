@@ -142,6 +142,22 @@ CI performs:
 5. Playwright API test execution
 6. Upload Playwright HTML and JSON reports
 
+## Flaky Test Agent
+
+The [Flaky test agent](.github/workflows/flaky-test-agent.yml) runs on the default branch daily at 03:17 UTC. Use **Actions → Flaky test agent → Run workflow** for an on-demand report. Select **publish** to allow that manual run to open a draft PR. Scheduled runs can publish automatically.
+
+The agent runs the full Playwright suite six times at the same commit with one worker and zero Playwright retries. A test must both pass and fail to count as flaky. The run summary and the `flaky-test-agent` artifact include probable causes and next steps, even when no supported patch is available. Runs default to the bundled mock API. To exercise a shared test environment, set the repository Actions variable `FLAKY_AGENT_BASE_URL` to its base URL. The suite sends POST, PUT, PATCH, and DELETE requests, so use an environment prepared for those tests.
+
+To let the job use `GITHUB_TOKEN` to open draft PRs, enable **Allow GitHub Actions to create and approve pull requests** under **Settings → Actions → General → Workflow permissions**. The agent submits up to one draft per run and checks for an open PR for the test or a prior PR from the same tested commit. Review the draft and run the repository's normal CI before merging.
+
+A candidate requires at least two observed failures and a supported edit to the affected test. Current strategies cover read-after-write API assertions and Playwright locator assertions. A patch must pass type checking and linting, then the full suite six times with the same test set. The agent ranks strategies using recent merged and closed draft PRs. A new strategy starts with a neutral score, and the report shows the feedback used. The agent proposes test changes through PRs and leaves merging to reviewers.
+
+To run detection from a clean checkout with dependencies installed:
+
+```bash
+FLAKY_AGENT_OUT="$(mktemp -d)" node .github/flaky-agent/run.mjs
+```
+
 ## How to Extend
 
 For a new API domain, add:
